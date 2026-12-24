@@ -23,6 +23,8 @@ const LUNCH_ID       = "92e34ada-ad49-3081-539f-bfc27194631d";
 const QUESTION_ID    = "eca47c54-9d0e-4f12-a31f-b44d6afae8a7";
 const FLASHCARD_ID   = "50b776c8-e015-7ae7-fa84-e9fe7149084f";
 const CAPTURE_ID     = "33aeecb9-cecc-48c6-95cb-c78b79005340";
+const DIGEST_DOC_ID  = "1XtDqAHM8oeuc9wSW2pOErTP_90W3blTx5o3UZVnRhNQ";
+const WC_DEVO_DOC_ID = "12TgTQfEgI2t_8rA2hjOIilTUuvammmcg2AQ8hr8EA1Q";
 
 // Helper function to fetch WorkFlowy full export and build a parent->children lookup
 const fetchWorkflowyExportMap = async () => {
@@ -529,6 +531,104 @@ const getDoingNowCards = async () => {
   }));
 };
 
+// Daily cache so Gemini only runs once per calendar day (unless ?refresh=1)
+let dailyCache = { dateKey: '', focusQuestion: '', wcFact: '' };
+
+const fetchGoogleDocText = async (docId) => {
+  const url = `https://docs.google.com/document/d/${docId}/export?format=txt`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Google Doc fetch failed (${res.status}) for ${docId}`);
+  }
+  return await res.text();
+};
+
+const callGeminiText = async (prompt) => {
+  const geminiKey = process.env.GEMINI_API_KEY;
+  if (!geminiKey) {
+    throw new Error('GEMINI_API_KEY is not configured');
+  }
+  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': geminiKey,
+    },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini error (${res.status}): ${errText}`);
+  }
+  const data = await res.json();
+  return (data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join(' ') || '').trim();
+};
+
+// Helper: Daily Calendar + Action-Oriented Focus Question + TN Workers' Comp Daily Fact
+const getDailyCards = async (tz = 'America/Chicago', forceRefresh = false) => {
+  const now = new Date();
+  const dateKey = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(now); // YYYY-MM-DD
+  const dateHeader = new Intl.DateTimeFormat('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: tz,
+  }).format(now);
+  const shortDate = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: tz,
+  }).format(now);
+
+  if (forceRefresh || dailyCache.dateKey !== dateKey || !dailyCache.focusQuestion || !dailyCache.wcFact) {
+    const [digestText, wcText] = await Promise.all([
+      fetchGoogleDocText(DIGEST_DOC_ID).catch(() => ''),
+      fetchGoogleDocText(WC_DEVO_DOC_ID).catch(() => ''),
+    ]);
+
+    const dayOfYear = Math.floor((now - new Date(now.getFullYear(), 0, 0)) / 86400000);
+
+    const focusPrompt = `Today is ${dateHeader}. Based on Kyle's Workflowy Daily Digest below, write ONE sharp, thought-provoking, action-oriented question (under 210 characters) that cuts through noise and drives his highest-leverage focus today. Return ONLY the question—no quotes, no preamble, no markdown.\n\nDIGEST:\n${digestText.slice(0, 7000)}`;
+
+    const wcPrompt = `Today is ${dateHeader} (day #${dayOfYear}). From Kyle's Tennessee Workers' Compensation curriculum/devotional doc below, select or distill ONE specific, accurate daily fact (citing the T.C.A. section or Tenn. Comp. R. & Regs. 0800-02 rule and a crisp plain-English takeaway, under 230 characters total). If multiple Day entries exist, pick one matching today or rotate by day #${dayOfYear}. Return ONLY the fact—no quotes, no markdown.\n\nWC DOC:\n${wcText.slice(0, 9000)}`;
+
+    const [focusQuestion, wcFact] = await Promise.all([
+      digestText
+        ? callGeminiText(focusPrompt).catch(() => "What is the single highest-leverage action you can finish before noon today?")
+        : Promise.resolve("Could not read Workflowy Daily Digest doc."),
+      wcText
+        ? callGeminiText(wcPrompt).catch(() => "T.C.A. § 50-6-116: Workers' comp laws are construed fairly and impartially—favoring neither employee nor employer.")
+        : Promise.resolve("Could not read WC Devo Index doc."),
+    ]);
+
+    dailyCache = {
+      dateKey,
+      focusQuestion: stripHtml(focusQuestion),
+      wcFact: stripHtml(wcFact),
+    };
+  }
+
+  return [
+    {
+      mode: "DAILY",
+      header: dateHeader,
+      body: dailyCache.focusQuestion,
+      footer: "KEY: TN WC Daily Fact  |  BOOT: Switch mode",
+    },
+    {
+      mode: "DAILY",
+      header: `TN WC Fact (${shortDate})`,
+      body: dailyCache.wcFact,
+      footer: "KEY: Focus Question  |  Hold KEY: Sync",
+    },
+  ];
+};
+
 // Factory function to create and configure the MCP server
 const createMcpServer = () => {
   const server = new Server(
@@ -744,7 +844,9 @@ app.get('/api/decks', requireDeckAuth, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 5;
     const tz = typeof req.query.tz === 'string' && req.query.tz ? req.query.tz : 'America/Chicago';
-    const [workflowyCards, doingNowCards, recipeCards, lunchCards, questionCards, flashcardCards] = await Promise.all([
+    const forceRefresh = req.query.refresh === '1';
+    const [dailyCards, workflowyCards, doingNowCards, recipeCards, lunchCards, questionCards, flashcardCards] = await Promise.all([
+      getDailyCards(tz, forceRefresh),
       getTodaysDeckCards(limit),
       getDoingNowCards(),
       getDinnerRecipeCards(tz),
@@ -755,6 +857,7 @@ app.get('/api/decks', requireDeckAuth, async (req, res) => {
     res.json({
       updatedAt: new Date().toISOString(),
       decks: {
+        DAILY: dailyCards,
         "TODAY'S DECK": workflowyCards,
         "DOING NOW": doingNowCards,
         RECIPE: recipeCards,
