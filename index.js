@@ -22,6 +22,7 @@ const DINNERS_ID     = "49a564ca-1e08-b7fb-7741-a2b21d35e384";
 const LUNCH_ID       = "92e34ada-ad49-3081-539f-bfc27194631d";
 const QUESTION_ID    = "eca47c54-9d0e-4f12-a31f-b44d6afae8a7";
 const FLASHCARD_ID   = "50b776c8-e015-7ae7-fa84-e9fe7149084f";
+const CAPTURE_ID     = "33aeecb9-cecc-48c6-95cb-c78b79005340";
 
 // Helper function to fetch WorkFlowy full export and build a parent->children lookup
 const fetchWorkflowyExportMap = async () => {
@@ -767,6 +768,89 @@ app.get('/api/decks', requireDeckAuth, async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// Voice-to-WorkFlowy Capture endpoint (accepts raw audio/wav, transcribes via Gemini, creates WorkFlowy bullet)
+app.post(
+  '/api/capture',
+  requireDeckAuth,
+  express.raw({ type: 'audio/wav', limit: '3mb' }),
+  async (req, res) => {
+    try {
+      const geminiKey = process.env.GEMINI_API_KEY;
+      if (!geminiKey) {
+        return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      }
+
+      if (!req.body || !Buffer.isBuffer(req.body) || req.body.length < 44) {
+        return res.status(400).json({ error: 'Missing or invalid audio/wav body.' });
+      }
+
+      const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+      const geminiRes = await fetch(geminiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': geminiKey,
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: 'Transcribe this short voice note into a clean, concise task or note. Return ONLY the transcribed text with no quotes, no markdown, and no extra commentary.',
+                },
+                {
+                  inlineData: {
+                    mimeType: 'audio/wav',
+                    data: req.body.toString('base64'),
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      });
+
+      if (!geminiRes.ok) {
+        const errText = await geminiRes.text();
+        throw new Error(`Gemini API Error (${geminiRes.status}): ${errText}`);
+      }
+
+      const geminiData = await geminiRes.json();
+      const transcript = (
+        geminiData?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join(' ') || ''
+      ).trim();
+
+      if (!transcript) {
+        return res.status(422).json({ error: 'Could not transcribe any speech from audio.' });
+      }
+
+      const wfRes = await fetch('https://workflowy.com/api/v1/nodes', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          parent_id: CAPTURE_ID,
+          name: transcript,
+        }),
+      });
+
+      if (!wfRes.ok) {
+        const wfErr = await wfRes.text();
+        throw new Error(`WorkFlowy Create Error (${wfRes.status}): ${wfErr}`);
+      }
+
+      res.json({ ok: true, text: transcript });
+    } catch (err) {
+      console.error('Error in /api/capture:', err);
+      res.status(500).json({ error: err.message });
+    }
+  }
+);
 
 // Root GET health check
 app.get('/', (req, res) => {
