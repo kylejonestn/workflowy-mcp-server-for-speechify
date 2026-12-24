@@ -836,6 +836,7 @@ app.post(
         body: JSON.stringify({
           parent_id: CAPTURE_ID,
           name: transcript,
+          position: 'top',
         }),
       });
 
