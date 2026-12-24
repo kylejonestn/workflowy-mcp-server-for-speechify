@@ -16,6 +16,7 @@ app.use(cors({ origin: '*' }));
 app.use(express.json());
 
 const TODAYS_DECK_ID = "c6936262-10a1-abf1-4d1a-6ac135557435";
+const DOING_NOW_ID   = "5182179e-4e8e-2330-1ea0-f85cd3c93953";
 const DINNERS_ID     = "49a564ca-1e08-b7fb-7741-a2b21d35e384";
 const LUNCH_ID       = "92e34ada-ad49-3081-539f-bfc27194631d";
 const QUESTION_ID    = "eca47c54-9d0e-4f12-a31f-b44d6afae8a7";
@@ -118,7 +119,7 @@ const getTodaysDeck = async () => {
   return formatOutline(foundNode);
 };
 
-// Strip HTML tags (e.g., <a href="...">Webex</a> -> Webex) and decode common entities
+// Strip HTML tags, decode common entities, and remove emoji glyphs that U8g2 Latin fonts can't render
 const stripHtml = (str = "") =>
   str
     .replace(/<a\b[^>]*>(.*?)<\/a>/gi, "$1")
@@ -128,6 +129,8 @@ const stripHtml = (str = "") =>
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, "")
+    .replace(/\s{2,}/g, " ")
     .trim();
 
 const isUncompleted = (node) => !(node.cp || node.completed || node.completedAt);
@@ -143,7 +146,7 @@ const getTodaysDeckCards = async (limit = 5) => {
   if (total === 0) {
     return [
       {
-        mode: "WORKFLOWY",
+        mode: "TODAY'S DECK",
         header: "Today's Deck (Done!)",
         body: "All items in Today's Deck are completed.",
         footer: "Hold KEY: Refresh  |  BOOT: Switch mode",
@@ -158,12 +161,12 @@ const getTodaysDeckCards = async (limit = 5) => {
     const isLast = idx === total - 1;
 
     return {
-      mode: "WORKFLOWY",
+      mode: "TODAY'S DECK",
       header: `Today's Deck (${idx + 1}/${total})`,
       body,
       footer: isLast
         ? "KEY: Back to #1  |  Hold KEY: Sync"
-        : "KEY: Next item  |  BOOT: Switch mode",
+        : "KEY: Next item  |  2x KEY: Back",
     };
   });
 };
@@ -460,6 +463,57 @@ const getFlashcardCards = async () => {
   return cards;
 };
 
+// Helper: fetch "Things I Could Be Doing Right Now" (categories -> items, skipping "More ..." bullets)
+const getDoingNowCards = async () => {
+  const categories = (await fetchDirectChildren(DOING_NOW_ID)).filter(
+    (c) => isUncompleted(c) && stripHtml(c.name || "").length > 0
+  );
+
+  const rawCards = [];
+  for (const cat of categories) {
+    const catName = stripHtml(cat.name || "");
+    const items = (await fetchDirectChildren(cat.id)).filter((item) => {
+      if (!isUncompleted(item)) return false;
+      const name = stripHtml(item.name || "");
+      if (!name) return false;
+      if (/^more\b/i.test(name)) return false; // Skip "More Chores", "More Social Plans/Ideas", etc.
+      return true;
+    });
+
+    const catShort = catName.length > 26 ? catName.slice(0, 23) + "..." : catName;
+    items.forEach((item) => {
+      const title = stripHtml(item.name || "");
+      const note = stripHtml(item.note || "");
+      rawCards.push({
+        catShort,
+        body: note ? `${title}\n${note}` : title,
+      });
+    });
+  }
+
+  if (rawCards.length === 0) {
+    return [
+      {
+        mode: "DOING NOW",
+        header: "Things To Do (Empty)",
+        body: "No active items found in Things I Could Be Doing Right Now.",
+        footer: "Hold KEY: Sync  |  BOOT: Switch mode",
+      },
+    ];
+  }
+
+  const selected = rawCards.slice(0, 40);
+  const total = selected.length;
+  return selected.map((c, idx) => ({
+    mode: "DOING NOW",
+    header: `${c.catShort} (${idx + 1}/${total})`,
+    body: c.body,
+    footer: idx === total - 1
+      ? "KEY: Back to #1  |  2x KEY: Back"
+      : "KEY: Next  |  2x KEY: Back",
+  }));
+};
+
 // Factory function to create and configure the MCP server
 const createMcpServer = () => {
   const server = new Server(
@@ -654,8 +708,9 @@ app.get('/api/deck', async (req, res) => {
 app.get('/api/decks', async (req, res) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 5;
-    const [workflowyCards, recipeCards, lunchCards, questionCards, flashcardCards] = await Promise.all([
+    const [workflowyCards, doingNowCards, recipeCards, lunchCards, questionCards, flashcardCards] = await Promise.all([
       getTodaysDeckCards(limit),
+      getDoingNowCards(),
       getDinnerRecipeCards(),
       getLunchCards(),
       getQuestionCards(),
@@ -664,7 +719,8 @@ app.get('/api/decks', async (req, res) => {
     res.json({
       updatedAt: new Date().toISOString(),
       decks: {
-        WORKFLOWY: workflowyCards,
+        "TODAY'S DECK": workflowyCards,
+        "DOING NOW": doingNowCards,
         RECIPE: recipeCards,
         LUNCH: lunchCards,
         QUESTION: questionCards,
