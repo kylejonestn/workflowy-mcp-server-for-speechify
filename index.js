@@ -799,7 +799,7 @@ app.post(
             {
               parts: [
                 {
-                  text: 'Transcribe this short voice note into a clean, concise task or note. Return ONLY the transcribed text with no quotes, no markdown, and no extra commentary.',
+                  text: 'Transcribe the spoken words in this audio into a clean, concise task or note. Return ONLY the exact transcribed text with no quotes or markdown. If the audio is silent, static, or has no intelligible speech, return an empty string.',
                 },
                 {
                   inlineData: {
