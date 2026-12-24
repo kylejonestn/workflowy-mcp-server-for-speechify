@@ -18,6 +18,7 @@ app.use(express.json());
 const TODAYS_DECK_ID = "c6936262-10a1-abf1-4d1a-6ac135557435";
 const DINNERS_ID     = "49a564ca-1e08-b7fb-7741-a2b21d35e384";
 const LUNCH_ID       = "92e34ada-ad49-3081-539f-bfc27194631d";
+const QUESTION_ID    = "eca47c54-9d0e-4f12-a31f-b44d6afae8a7";
 
 // Helper function to fetch WorkFlowy full export and build a parent->children lookup
 const fetchWorkflowyExportMap = async () => {
@@ -355,6 +356,43 @@ const getLunchCards = async () => {
   });
 };
 
+// Helper: fetch Question of the Day (top-level bullets only, no sub-bullets, randomized)
+const getQuestionCards = async () => {
+  const questions = (await fetchDirectChildren(QUESTION_ID))
+    .filter(isUncompleted)
+    .map((n) => stripHtml(n.name || ""))
+    .filter(Boolean);
+
+  if (questions.length === 0) {
+    return [
+      {
+        mode: "QUESTION",
+        header: "Question of the Day",
+        body: "No questions found in WorkFlowy.",
+        footer: "Hold KEY: Sync  |  BOOT: Switch mode",
+      },
+    ];
+  }
+
+  // Fisher-Yates shuffle on every sync
+  for (let i = questions.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [questions[i], questions[j]] = [questions[j], questions[i]];
+  }
+
+  const selected = questions.slice(0, 20);
+  const total = selected.length;
+
+  return selected.map((q, idx) => ({
+    mode: "QUESTION",
+    header: `Question (${idx + 1}/${total})`,
+    body: q,
+    footer: idx === total - 1
+      ? "KEY: Restart  |  Hold KEY: Shuffle"
+      : "KEY: Next question  |  Hold KEY: Shuffle",
+  }));
+};
+
 // Factory function to create and configure the MCP server
 const createMcpServer = () => {
   const server = new Server(
@@ -549,10 +587,11 @@ app.get('/api/deck', async (req, res) => {
 app.get('/api/decks', async (req, res) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 5;
-    const [workflowyCards, recipeCards, lunchCards] = await Promise.all([
+    const [workflowyCards, recipeCards, lunchCards, questionCards] = await Promise.all([
       getTodaysDeckCards(limit),
       getDinnerRecipeCards(),
       getLunchCards(),
+      getQuestionCards(),
     ]);
     res.json({
       updatedAt: new Date().toISOString(),
@@ -560,6 +599,7 @@ app.get('/api/decks', async (req, res) => {
         WORKFLOWY: workflowyCards,
         RECIPE: recipeCards,
         LUNCH: lunchCards,
+        QUESTION: questionCards,
       },
     });
   } catch (err) {
