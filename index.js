@@ -2,6 +2,12 @@ import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
 import sharp from 'sharp';
+import ffmpegPath from 'ffmpeg-static';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import {
@@ -9,6 +15,8 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import fetch from 'node-fetch';
+
+const execFileAsync = promisify(execFile);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -1032,6 +1040,18 @@ app.get('/api/photos', requireDeckAuth, async (req, res) => {
   }
 });
 
+// Pick best media URL from an X API media object (lowest-bitrate MP4 for videos/GIFs, or image URL)
+const pickXMediaUrl = (m) => {
+  if (!m) return null;
+  if ((m.type === 'video' || m.type === 'animated_gif') && Array.isArray(m.video_info?.variants)) {
+    const mp4s = m.video_info.variants
+      .filter((v) => v.content_type === 'video/mp4' && v.url)
+      .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0));
+    if (mp4s.length > 0) return mp4s[0].url;
+  }
+  return m.media_url_https || null;
+};
+
 // Resolve x.com / twitter.com status links to direct media URLs via vxtwitter, with optional X_AUTH_TOKEN/X_CT0 fallback
 const resolveMediaUrl = async (rawUrl) => {
   const xMatch = rawUrl.match(/^https?:\/\/(?:www\.)?(?:x\.com|twitter\.com)\/([^/]+)\/status\/(\d+)/i);
@@ -1046,8 +1066,8 @@ const resolveMediaUrl = async (rawUrl) => {
       const data = await res.json();
       if (Array.isArray(data.media_extended) && data.media_extended.length > 0) {
         const m = data.media_extended[0];
-        if (m.thumbnail_url && m.type === 'video') return m.thumbnail_url;
         if (m.url) return m.url;
+        if (m.thumbnail_url) return m.thumbnail_url;
       }
       if (Array.isArray(data.mediaURLs) && data.mediaURLs.length > 0) {
         return data.mediaURLs[0];
@@ -1078,8 +1098,9 @@ const resolveMediaUrl = async (rawUrl) => {
       if (v1Res.ok) {
         const tweet = await v1Res.json();
         const media = tweet?.extended_entities?.media || tweet?.entities?.media;
-        if (Array.isArray(media) && media.length > 0 && media[0].media_url_https) {
-          return media[0].media_url_https;
+        if (Array.isArray(media) && media.length > 0) {
+          const picked = pickXMediaUrl(media[0]);
+          if (picked) return picked;
         }
       }
     } catch (e) {
@@ -1119,8 +1140,9 @@ const resolveMediaUrl = async (rawUrl) => {
         const rawResult = gqlData?.data?.tweetResult?.result;
         const tweet = rawResult?.tweet || rawResult;
         const media = tweet?.legacy?.extended_entities?.media || tweet?.legacy?.entities?.media;
-        if (Array.isArray(media) && media.length > 0 && media[0].media_url_https) {
-          return media[0].media_url_https;
+        if (Array.isArray(media) && media.length > 0) {
+          const picked = pickXMediaUrl(media[0]);
+          if (picked) return picked;
         }
       }
     } catch (e) {
@@ -1129,6 +1151,40 @@ const resolveMediaUrl = async (rawUrl) => {
   }
 
   return rawUrl;
+};
+
+// Extract up to 16 grayscale 400x300 frames from a video buffer using ffmpeg-static
+const extractVideoFramesToXbm = async (videoBuf, fps = 6, maxFrames = 16) => {
+  if (!ffmpegPath) throw new Error('ffmpeg-static binary not available');
+  const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const tmpIn = path.join(os.tmpdir(), `ambient_in_${id}.mp4`);
+  const tmpOut = path.join(os.tmpdir(), `ambient_out_${id}.raw`);
+  try {
+    await fs.writeFile(tmpIn, videoBuf);
+    await execFileAsync(
+      ffmpegPath,
+      [
+        '-y',
+        '-i', tmpIn,
+        '-vf', `fps=${fps},scale=400:300:force_original_aspect_ratio=increase,crop=400:300,format=gray`,
+        '-frames:v', String(maxFrames),
+        '-f', 'rawvideo',
+        '-pix_fmt', 'gray',
+        tmpOut,
+      ],
+      { timeout: 25000 }
+    );
+    const rawBuf = await fs.readFile(tmpOut);
+    const frameSize = 400 * 300;
+    const frameBuffers = [];
+    for (let offset = 0; offset + frameSize <= rawBuf.length && frameBuffers.length < maxFrames; offset += frameSize) {
+      frameBuffers.push(floydSteinbergToXbm(rawBuf.subarray(offset, offset + frameSize), 400, 300));
+    }
+    return frameBuffers;
+  } finally {
+    await fs.unlink(tmpIn).catch(() => {});
+    await fs.unlink(tmpOut).catch(() => {});
+  }
 };
 
 // Download, center-crop to 400x300, dither to 1-bit XBM (4-byte header + N * 15,000 bytes)
@@ -1147,7 +1203,23 @@ app.get('/api/photo', requireDeckAuth, async (req, res) => {
       return res.status(502).send(`Failed to fetch photo (${imgRes.status})`);
     }
 
+    const contentType = (imgRes.headers.get('content-type') || '').toLowerCase();
+    const isVideo = contentType.startsWith('video/') || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(targetUrl);
     const inputBuf = Buffer.from(await imgRes.arrayBuffer());
+
+    if (isVideo) {
+      const fps = 6;
+      const frameBuffers = await extractVideoFramesToXbm(inputBuf, fps, 16);
+      if (frameBuffers.length === 0) {
+        return res.status(422).send('No video frames extracted');
+      }
+      const header = Buffer.from([frameBuffers.length, frameBuffers.length > 1 ? fps : 0, 0, 0]);
+      const out = Buffer.concat([header, ...frameBuffers]);
+      res.set('Content-Type', 'application/octet-stream');
+      res.set('Content-Length', String(out.length));
+      return res.send(out);
+    }
+
     const meta = await sharp(inputBuf, { animated: true }).metadata();
     const totalPages = meta.pages || 1;
 
