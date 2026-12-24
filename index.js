@@ -993,10 +993,11 @@ const floydSteinbergToXbm = (grayBuf, w = 400, h = 300) => {
     for (let x = 0; x < w; x++) {
       const idx = y * w + x;
       const oldVal = err[idx];
-      const newVal = oldVal < 128 ? 0 : 255; // 0 = black ink, 255 = white background
+      const newVal = oldVal < 128 ? 0 : 255; // 0 = black, 255 = white
       const qErr = oldVal - newVal;
 
-      if (newVal === 0) {
+      // On the RLCD in dark mode, 1 = white/bright pixel, 0 = black/dark pixel
+      if (newVal === 255) {
         xbm[y * rowBytes + (x >> 3)] |= (1 << (x & 7));
       }
 
