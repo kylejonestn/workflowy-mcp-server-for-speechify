@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import crypto from 'crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import {
@@ -688,13 +689,33 @@ app.post('/message', async (req, res) => {
   }
 });
 
+// Auth middleware for Ambient Deck endpoints
+const requireDeckAuth = (req, res, next) => {
+  const expected = process.env.DECK_API_TOKEN;
+  if (!expected) {
+    return res.status(503).json({ error: 'DECK_API_TOKEN is not configured on the server.' });
+  }
+
+  const authHeader = req.get('authorization') || '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const provided = bearerToken || req.get('x-deck-token') || '';
+
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  next();
+};
+
 // Ambient Deck JSON endpoint (returns top uncompleted Today's Deck items)
-app.get('/api/deck', async (req, res) => {
+app.get('/api/deck', requireDeckAuth, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 5;
     const cards = await getTodaysDeckCards(limit);
     res.json({
-      mode: 'WORKFLOWY',
+      mode: "TODAY'S DECK",
       updatedAt: new Date().toISOString(),
       cards,
     });
@@ -705,7 +726,7 @@ app.get('/api/deck', async (req, res) => {
 });
 
 // Multi-mode Ambient Deck JSON endpoint (syncs all WorkFlowy-backed modes)
-app.get('/api/decks', async (req, res) => {
+app.get('/api/decks', requireDeckAuth, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 5;
     const [workflowyCards, doingNowCards, recipeCards, lunchCards, questionCards, flashcardCards] = await Promise.all([
