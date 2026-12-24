@@ -17,6 +17,7 @@ app.use(express.json());
 
 const TODAYS_DECK_ID = "c6936262-10a1-abf1-4d1a-6ac135557435";
 const DINNERS_ID     = "49a564ca-1e08-b7fb-7741-a2b21d35e384";
+const LUNCH_ID       = "92e34ada-ad49-3081-539f-bfc27194631d";
 
 // Helper function to fetch WorkFlowy full export and build a parent->children lookup
 const fetchWorkflowyExportMap = async () => {
@@ -285,6 +286,75 @@ const getDinnerRecipeCards = async () => {
   return cards;
 };
 
+// Helper: fetch Weekly Lunch -> supports grouped (Kyle, Ariel, Salad) or flat ingredient lists
+const getLunchCards = async () => {
+  const topNodes = (await fetchDirectChildren(LUNCH_ID)).filter(
+    (n) => isUncompleted(n) && stripHtml(n.name || "").length > 0
+  );
+
+  if (topNodes.length === 0) {
+    return [
+      {
+        mode: "LUNCH",
+        header: "Weekly Lunch (Empty)",
+        body: "No lunch items found in WorkFlowy.",
+        footer: "Hold KEY: Sync  |  BOOT: Switch mode",
+      },
+    ];
+  }
+
+  // Check each top node for children
+  const groups = await Promise.all(
+    topNodes.map(async (node) => {
+      const name = stripHtml(node.name || "");
+      const note = stripHtml(node.note || "");
+      const children = (await fetchDirectChildren(node.id)).filter(
+        (c) => isUncompleted(c) && stripHtml(c.name || "").length > 0
+      );
+      return { name, note, children };
+    })
+  );
+
+  const hasSubgroups = groups.some((g) => g.children.length > 0);
+  if (!hasSubgroups) {
+    // Flat ingredient list
+    const items = groups.map((g) => (g.note ? `${g.name} (${g.note})` : g.name));
+    const body = items.length <= 6 ? items.map((x) => `• ${x}`).join("\n") : items.join(", ");
+    return [
+      {
+        mode: "LUNCH",
+        header: "Weekly Lunch",
+        body,
+        footer: "Hold KEY: Sync  |  BOOT: Switch mode",
+      },
+    ];
+  }
+
+  const total = groups.length;
+  return groups.map((g, idx) => {
+    let body = "";
+    if (g.children.length > 0) {
+      const items = g.children.map((c) => {
+        const cn = stripHtml(c.name || "");
+        const cnote = stripHtml(c.note || "");
+        return cnote ? `${cn} (${cnote})` : cn;
+      });
+      body = items.length <= 6 ? items.map((x) => `• ${x}`).join("\n") : items.join(", ");
+    } else {
+      body = g.note ? `${g.name}\n(${g.note})` : g.name;
+    }
+
+    return {
+      mode: "LUNCH",
+      header: `Lunch: ${g.name} (${idx + 1}/${total})`,
+      body,
+      footer: idx === total - 1
+        ? "KEY: Back to #1  |  Hold KEY: Sync"
+        : "KEY: Next lunch  |  BOOT: Switch mode",
+    };
+  });
+};
+
 // Factory function to create and configure the MCP server
 const createMcpServer = () => {
   const server = new Server(
@@ -479,15 +549,17 @@ app.get('/api/deck', async (req, res) => {
 app.get('/api/decks', async (req, res) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 5;
-    const [workflowyCards, recipeCards] = await Promise.all([
+    const [workflowyCards, recipeCards, lunchCards] = await Promise.all([
       getTodaysDeckCards(limit),
       getDinnerRecipeCards(),
+      getLunchCards(),
     ]);
     res.json({
       updatedAt: new Date().toISOString(),
       decks: {
         WORKFLOWY: workflowyCards,
         RECIPE: recipeCards,
+        LUNCH: lunchCards,
       },
     });
   } catch (err) {
