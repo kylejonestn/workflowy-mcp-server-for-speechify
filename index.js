@@ -173,8 +173,21 @@ const getTodaysDeckCards = async (limit = 5) => {
 };
 
 // Helper: fetch Dinners -> Monday..Sunday -> Recipes and flatten into step-by-step cards
-const getDinnerRecipeCards = async () => {
-  const dayNodes = (await fetchDirectChildren(DINNERS_ID)).filter(isUncompleted);
+// Rotates days so today's day of the week appears first
+const getDinnerRecipeCards = async (tz = "America/Chicago") => {
+  const rawDayNodes = (await fetchDirectChildren(DINNERS_ID)).filter(isUncompleted);
+  const todayName = new Intl.DateTimeFormat("en-US", {
+    weekday: "long",
+    timeZone: tz,
+  }).format(new Date()).toLowerCase();
+
+  const todayIdx = rawDayNodes.findIndex((d) =>
+    stripHtml(d.name || "").toLowerCase().startsWith(todayName)
+  );
+  const dayNodes = todayIdx > 0
+    ? [...rawDayNodes.slice(todayIdx), ...rawDayNodes.slice(0, todayIdx)]
+    : rawDayNodes;
+
   const cards = [];
 
   for (const dayNode of dayNodes) {
@@ -729,10 +742,11 @@ app.get('/api/deck', requireDeckAuth, async (req, res) => {
 app.get('/api/decks', requireDeckAuth, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 5;
+    const tz = typeof req.query.tz === 'string' && req.query.tz ? req.query.tz : 'America/Chicago';
     const [workflowyCards, doingNowCards, recipeCards, lunchCards, questionCards, flashcardCards] = await Promise.all([
       getTodaysDeckCards(limit),
       getDoingNowCards(),
-      getDinnerRecipeCards(),
+      getDinnerRecipeCards(tz),
       getLunchCards(),
       getQuestionCards(),
       getFlashcardCards(),
