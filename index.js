@@ -15,8 +15,8 @@ const WORKFLOWY_API_KEY = process.env.WORKFLOWY_API_KEY;
 app.use(cors({ origin: '*' }));
 app.use(express.json());
 
-// Helper function to fetch and format "Today's Deck"
-const getTodaysDeck = async () => {
+// Helper function to fetch WorkFlowy tree and locate "Today's Deck" node
+const fetchTodaysDeckNode = async () => {
   const response = await fetch('https://workflowy.com/api/v1/tree', {
     headers: {
       Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
@@ -29,11 +29,11 @@ const getTodaysDeck = async () => {
   }
 
   const data = await response.json();
-  
+
   // 1. Target your specific "Today's Deck" node
   const targetId = "c6936262-10a1-abf1-4d1a-6ac135557435";
   let foundNode = null;
-  
+
   // 2. Recursively search the JSON structure
   const findNode = (nodes) => {
     if (!nodes || !Array.isArray(nodes)) return;
@@ -43,7 +43,7 @@ const getTodaysDeck = async () => {
         foundNode = node;
         return;
       }
-      // Check standard 'children' array or shortened 'ch' array 
+      // Check standard 'children' array or shortened 'ch' array
       if (node.children) findNode(node.children);
       else if (node.ch) findNode(node.ch);
     }
@@ -51,12 +51,18 @@ const getTodaysDeck = async () => {
 
   // Initialize search at the root of the data object
   findNode(Array.isArray(data) ? data : (data.items || data.children || [data]));
+  return { foundNode, targetId };
+};
+
+// Helper function to fetch and format "Today's Deck" as outline text for MCP
+const getTodaysDeck = async () => {
+  const { foundNode, targetId } = await fetchTodaysDeckNode();
 
   if (!foundNode) {
     return `Could not find node with ID ${targetId}.`;
   }
 
-  // 3. Format the JSON node into a clean text outline for the AI
+  // Format the JSON node into a clean text outline for the AI
   const formatOutline = (node, depth = 0) => {
     // Fallbacks for 'name' or 'nm' (Workflowy internal abbreviations)
     let text = "  ".repeat(depth) + "- " + (node.name || node.nm || "Untitled");
@@ -75,6 +81,50 @@ const getTodaysDeck = async () => {
   };
 
   return formatOutline(foundNode);
+};
+
+// Helper function to format uncompleted "Today's Deck" items as Ambient Deck cards
+const getTodaysDeckCards = async (limit = 5) => {
+  const { foundNode, targetId } = await fetchTodaysDeckNode();
+
+  if (!foundNode) {
+    throw new Error(`Could not find node with ID ${targetId}.`);
+  }
+
+  const children = foundNode.children || foundNode.ch || [];
+  const uncompleted = children.filter(
+    (node) => !(node.cp || node.completed || node.completedAt)
+  );
+
+  const topItems = uncompleted.slice(0, Math.max(1, Math.min(limit, 10)));
+  const total = topItems.length;
+
+  if (total === 0) {
+    return [
+      {
+        mode: "WORKFLOWY",
+        header: "Today's Deck (Done!)",
+        body: "All items in Today's Deck are completed.",
+        footer: "Hold KEY: Refresh  |  BOOT: Switch mode",
+      },
+    ];
+  }
+
+  return topItems.map((item, idx) => {
+    const title = (item.name || item.nm || "Untitled").trim();
+    const note = (item.note || item.no || "").trim();
+    const body = note ? `${title}\n${note}` : title;
+    const isLast = idx === total - 1;
+
+    return {
+      mode: "WORKFLOWY",
+      header: `Today's Deck (${idx + 1}/${total})`,
+      body,
+      footer: isLast
+        ? "KEY: Back to #1  |  Hold KEY: Sync"
+        : "KEY: Next item  |  BOOT: Switch mode",
+    };
+  });
 };
 
 // Factory function to create and configure the MCP server
@@ -248,6 +298,22 @@ app.post('/message', async (req, res) => {
   } else {
     // Fallback to direct JSON-RPC handler if sessionId is omitted
     await handleDirectJsonRpc(req, res);
+  }
+});
+
+// Ambient Deck JSON endpoint (returns top uncompleted Today's Deck items)
+app.get('/api/deck', async (req, res) => {
+  try {
+    const limit = parseInt(req.query.limit, 10) || 5;
+    const cards = await getTodaysDeckCards(limit);
+    res.json({
+      mode: 'WORKFLOWY',
+      updatedAt: new Date().toISOString(),
+      cards,
+    });
+  } catch (err) {
+    console.error('Error in /api/deck:', err);
+    res.status(500).json({ error: err.message });
   }
 });
 
