@@ -15,9 +15,11 @@ const WORKFLOWY_API_KEY = process.env.WORKFLOWY_API_KEY;
 app.use(cors({ origin: '*' }));
 app.use(express.json());
 
-// Helper function to fetch WorkFlowy tree and locate "Today's Deck" node
+const TODAYS_DECK_ID = "c6936262-10a1-abf1-4d1a-6ac135557435";
+
+// Helper function to fetch WorkFlowy full export and locate "Today's Deck" node (for MCP)
 const fetchTodaysDeckNode = async () => {
-  const response = await fetch('https://workflowy.com/api/v1/tree', {
+  const response = await fetch('https://workflowy.com/api/v1/nodes-export', {
     headers: {
       Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
       'Content-Type': 'application/json',
@@ -25,33 +27,33 @@ const fetchTodaysDeckNode = async () => {
   });
 
   if (!response.ok) {
-    throw new Error(`Workflowy API Error: ${response.statusText}`);
+    throw new Error(`Workflowy API Error: ${response.status} ${response.statusText}`);
   }
 
   const data = await response.json();
+  const nodesList = Array.isArray(data) ? data : (data.nodes || data.items || []);
 
-  // 1. Target your specific "Today's Deck" node
-  const targetId = "c6936262-10a1-abf1-4d1a-6ac135557435";
-  let foundNode = null;
+  // Build parent -> children map if flat nodes-export list, or search nested tree
+  let foundNode = nodesList.find(
+    (n) => n.id === TODAYS_DECK_ID || (n.id && n.id.includes(TODAYS_DECK_ID))
+  );
 
-  // 2. Recursively search the JSON structure
-  const findNode = (nodes) => {
-    if (!nodes || !Array.isArray(nodes)) return;
-    for (const node of nodes) {
-      // Workflowy IDs can be strict UUIDs or 12-char strings
-      if (node.id === targetId || (node.id && node.id.includes(targetId))) {
-        foundNode = node;
-        return;
-      }
-      // Check standard 'children' array or shortened 'ch' array
-      if (node.children) findNode(node.children);
-      else if (node.ch) findNode(node.ch);
+  if (foundNode && !foundNode.children && !foundNode.ch) {
+    // nodes-export returns a flat array with parent_id; attach direct children recursively
+    const byParent = new Map();
+    for (const n of nodesList) {
+      const pid = n.parent_id || '__root__';
+      if (!byParent.has(pid)) byParent.set(pid, []);
+      byParent.get(pid).push(n);
     }
-  };
+    const attachChildren = (node) => {
+      const kids = (byParent.get(node.id) || []).sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+      return { ...node, children: kids.map(attachChildren) };
+    };
+    foundNode = attachChildren(foundNode);
+  }
 
-  // Initialize search at the root of the data object
-  findNode(Array.isArray(data) ? data : (data.items || data.children || [data]));
-  return { foundNode, targetId };
+  return { foundNode, targetId: TODAYS_DECK_ID };
 };
 
 // Helper function to fetch and format "Today's Deck" as outline text for MCP
@@ -64,7 +66,6 @@ const getTodaysDeck = async () => {
 
   // Format the JSON node into a clean text outline for the AI
   const formatOutline = (node, depth = 0) => {
-    // Fallbacks for 'name' or 'nm' (Workflowy internal abbreviations)
     let text = "  ".repeat(depth) + "- " + (node.name || node.nm || "Untitled");
     
     if (node.note || node.no) {
@@ -83,15 +84,25 @@ const getTodaysDeck = async () => {
   return formatOutline(foundNode);
 };
 
-// Helper function to format uncompleted "Today's Deck" items as Ambient Deck cards
+// Helper function to fetch direct children of "Today's Deck" via /api/v1/nodes
 const getTodaysDeckCards = async (limit = 5) => {
-  const { foundNode, targetId } = await fetchTodaysDeckNode();
+  const url = `https://workflowy.com/api/v1/nodes?parent_id=${encodeURIComponent(TODAYS_DECK_ID)}`;
+  const response = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+  });
 
-  if (!foundNode) {
-    throw new Error(`Could not find node with ID ${targetId}.`);
+  if (!response.ok) {
+    throw new Error(`Workflowy API Error: ${response.status} ${response.statusText}`);
   }
 
-  const children = foundNode.children || foundNode.ch || [];
+  const data = await response.json();
+  const children = (data.nodes || data.items || [])
+    .slice()
+    .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+
   const uncompleted = children.filter(
     (node) => !(node.cp || node.completed || node.completedAt)
   );
