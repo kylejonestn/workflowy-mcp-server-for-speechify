@@ -1032,7 +1032,7 @@ app.get('/api/photos', requireDeckAuth, async (req, res) => {
   }
 });
 
-// Resolve x.com / twitter.com status links to direct media URLs via vxtwitter/fxtwitter
+// Resolve x.com / twitter.com status links to direct media URLs via vxtwitter, with optional X_AUTH_TOKEN/X_CT0 fallback
 const resolveMediaUrl = async (rawUrl) => {
   const xMatch = rawUrl.match(/^https?:\/\/(?:www\.)?(?:x\.com|twitter\.com)\/([^/]+)\/status\/(\d+)/i);
   if (!xMatch) return rawUrl;
@@ -1056,6 +1056,78 @@ const resolveMediaUrl = async (rawUrl) => {
   } catch (e) {
     console.warn('vxtwitter resolve failed:', e.message);
   }
+
+  // Fallback for age-restricted / login-walled posts using session cookies in Render env vars
+  const authToken = process.env.X_AUTH_TOKEN;
+  const ct0 = process.env.X_CT0;
+  if (authToken && ct0) {
+    const xHeaders = {
+      Authorization: 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA',
+      Cookie: `auth_token=${authToken}; ct0=${ct0}`,
+      'x-csrf-token': ct0,
+      'x-twitter-auth-type': 'OAuth2Session',
+      'x-twitter-active-user': 'yes',
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    };
+
+    try {
+      const v1Res = await fetch(
+        `https://x.com/i/api/1.1/statuses/show.json?id=${statusId}&include_entities=true&tweet_mode=extended`,
+        { headers: xHeaders }
+      );
+      if (v1Res.ok) {
+        const tweet = await v1Res.json();
+        const media = tweet?.extended_entities?.media || tweet?.entities?.media;
+        if (Array.isArray(media) && media.length > 0 && media[0].media_url_https) {
+          return media[0].media_url_https;
+        }
+      }
+    } catch (e) {
+      console.warn('X v1.1 authenticated resolve failed:', e.message);
+    }
+
+    try {
+      const gqlId = process.env.X_GQL_QUERY_ID || '2ICD7_8_wA62P5c7w9l4Xg';
+      const variables = encodeURIComponent(JSON.stringify({
+        tweetId: statusId,
+        withCommunity: false,
+        includePromotedContent: false,
+        withVoice: false,
+      }));
+      const features = encodeURIComponent(JSON.stringify({
+        creator_subscriptions_tweet_preview_api_enabled: true,
+        tweetypie_unmention_optimization_enabled: true,
+        responsive_web_edit_tweet_api_enabled: true,
+        graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+        view_counts_everywhere_api_enabled: true,
+        longform_notetweets_consumption_enabled: true,
+        responsive_web_twitter_article_tweet_consumption_enabled: false,
+        tweet_awards_web_tipping_enabled: false,
+        freedom_of_speech_not_reach_fetch_enabled: true,
+        standardized_nudges_misinfo: true,
+        responsive_web_graphql_exclude_directive_enabled: true,
+        verified_phone_label_enabled: false,
+        responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+        responsive_web_graphql_timeline_navigation_enabled: true,
+      }));
+      const gqlRes = await fetch(
+        `https://x.com/i/api/graphql/${gqlId}/TweetResultByRestId?variables=${variables}&features=${features}`,
+        { headers: xHeaders }
+      );
+      if (gqlRes.ok) {
+        const gqlData = await gqlRes.json();
+        const rawResult = gqlData?.data?.tweetResult?.result;
+        const tweet = rawResult?.tweet || rawResult;
+        const media = tweet?.legacy?.extended_entities?.media || tweet?.legacy?.entities?.media;
+        if (Array.isArray(media) && media.length > 0 && media[0].media_url_https) {
+          return media[0].media_url_https;
+        }
+      }
+    } catch (e) {
+      console.warn('X GraphQL authenticated resolve failed:', e.message);
+    }
+  }
+
   return rawUrl;
 };
 
