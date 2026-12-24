@@ -785,7 +785,7 @@ app.post(
         return res.status(400).json({ error: 'Missing or invalid audio/wav body.' });
       }
 
-      const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+      const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
       const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
       const geminiRes = await fetch(geminiUrl, {
