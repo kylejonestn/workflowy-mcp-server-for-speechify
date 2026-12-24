@@ -16,9 +16,10 @@ app.use(cors({ origin: '*' }));
 app.use(express.json());
 
 const TODAYS_DECK_ID = "c6936262-10a1-abf1-4d1a-6ac135557435";
+const DINNERS_ID     = "49a564ca-1e08-b7fb-7741-a2b21d35e384";
 
-// Helper function to fetch WorkFlowy full export and locate "Today's Deck" node (for MCP)
-const fetchTodaysDeckNode = async () => {
+// Helper function to fetch WorkFlowy full export and build a parent->children lookup
+const fetchWorkflowyExportMap = async () => {
   const response = await fetch('https://workflowy.com/api/v1/nodes-export', {
     headers: {
       Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
@@ -33,21 +34,51 @@ const fetchTodaysDeckNode = async () => {
   const data = await response.json();
   const nodesList = Array.isArray(data) ? data : (data.nodes || data.items || []);
 
-  // Build parent -> children map if flat nodes-export list, or search nested tree
+  const byId = new Map();
+  const byParent = new Map();
+  for (const n of nodesList) {
+    byId.set(n.id, n);
+    const pid = n.parent_id || '__root__';
+    if (!byParent.has(pid)) byParent.set(pid, []);
+    byParent.get(pid).push(n);
+  }
+
+  for (const kids of byParent.values()) {
+    kids.sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+  }
+
+  return { nodesList, byId, byParent };
+};
+
+// Helper function to fetch direct children of a node via /api/v1/nodes
+const fetchDirectChildren = async (parentId) => {
+  const url = `https://workflowy.com/api/v1/nodes?parent_id=${encodeURIComponent(parentId)}`;
+  const response = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`Workflowy API Error: ${response.status} ${response.statusText}`);
+  }
+  const data = await response.json();
+  return (data.nodes || data.items || [])
+    .slice()
+    .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+};
+
+// Helper function to fetch WorkFlowy full export and locate "Today's Deck" node (for MCP)
+const fetchTodaysDeckNode = async () => {
+  const { nodesList, byParent } = await fetchWorkflowyExportMap();
+
   let foundNode = nodesList.find(
     (n) => n.id === TODAYS_DECK_ID || (n.id && n.id.includes(TODAYS_DECK_ID))
   );
 
   if (foundNode && !foundNode.children && !foundNode.ch) {
-    // nodes-export returns a flat array with parent_id; attach direct children recursively
-    const byParent = new Map();
-    for (const n of nodesList) {
-      const pid = n.parent_id || '__root__';
-      if (!byParent.has(pid)) byParent.set(pid, []);
-      byParent.get(pid).push(n);
-    }
     const attachChildren = (node) => {
-      const kids = (byParent.get(node.id) || []).sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+      const kids = byParent.get(node.id) || [];
       return { ...node, children: kids.map(attachChildren) };
     };
     foundNode = attachChildren(foundNode);
@@ -96,28 +127,12 @@ const stripHtml = (str = "") =>
     .replace(/&#39;/g, "'")
     .trim();
 
+const isUncompleted = (node) => !(node.cp || node.completed || node.completedAt);
+
 // Helper function to fetch direct children of "Today's Deck" via /api/v1/nodes
 const getTodaysDeckCards = async (limit = 5) => {
-  const url = `https://workflowy.com/api/v1/nodes?parent_id=${encodeURIComponent(TODAYS_DECK_ID)}`;
-  const response = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-  });
-
-  if (!response.ok) {
-    throw new Error(`Workflowy API Error: ${response.status} ${response.statusText}`);
-  }
-
-  const data = await response.json();
-  const children = (data.nodes || data.items || [])
-    .slice()
-    .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
-
-  const uncompleted = children.filter(
-    (node) => !(node.cp || node.completed || node.completedAt)
-  );
+  const children = await fetchDirectChildren(TODAYS_DECK_ID);
+  const uncompleted = children.filter(isUncompleted);
 
   const topItems = uncompleted.slice(0, Math.max(1, Math.min(limit, 10)));
   const total = topItems.length;
@@ -148,6 +163,126 @@ const getTodaysDeckCards = async (limit = 5) => {
         : "KEY: Next item  |  BOOT: Switch mode",
     };
   });
+};
+
+// Helper: fetch Dinners -> Monday..Sunday -> Recipes and flatten into step-by-step cards
+const getDinnerRecipeCards = async () => {
+  const dayNodes = (await fetchDirectChildren(DINNERS_ID)).filter(isUncompleted);
+  const cards = [];
+
+  for (const dayNode of dayNodes) {
+    const dayName = stripHtml(dayNode.name || "");
+    if (!dayName) continue;
+
+    const mealNodes = (await fetchDirectChildren(dayNode.id)).filter((m) => {
+      const name = stripHtml(m.name || "");
+      return name.length > 0 && isUncompleted(m);
+    });
+
+    for (const meal of mealNodes) {
+      const mealName = stripHtml(meal.name || "");
+      const mealNote = stripHtml(meal.note || "");
+      const sections = (await fetchDirectChildren(meal.id)).filter(isUncompleted);
+
+      const mealSteps = [];
+      let ingredientsList = [];
+
+      for (const sec of sections) {
+        const secName = stripHtml(sec.name || "");
+        if (!secName) continue;
+
+        if (/^ingredients$/i.test(secName)) {
+          const ingNodes = (await fetchDirectChildren(sec.id)).filter(isUncompleted);
+          ingredientsList = ingNodes
+            .map((n) => stripHtml(n.name || ""))
+            .filter(Boolean);
+        } else if (/^directions$/i.test(secName)) {
+          const dirChildren = (await fetchDirectChildren(sec.id)).filter(isUncompleted);
+          for (const dc of dirChildren) {
+            const dcName = stripHtml(dc.name || "");
+            if (!dcName) continue;
+            const subNodes = (await fetchDirectChildren(dc.id)).filter(isUncompleted);
+            // If dc is a phase like "Prep" or "Cook" with sub-steps, promote each sub-step
+            if (subNodes.length > 0 && /^(prep|cook|finish|assemble|bake|serve)/i.test(dcName)) {
+              for (const step of subNodes) {
+                const stepText = stripHtml(step.name || "");
+                if (!stepText) continue;
+                const stepNote = stripHtml(step.note || "");
+                const nested = (await fetchDirectChildren(step.id)).filter(isUncompleted);
+                let fullBody = `[${dcName}] ${stepText}`;
+                if (nested.length > 0) {
+                  const nestedNames = nested.map((x) => stripHtml(x.name || "")).filter(Boolean);
+                  if (nestedNames.length > 0) {
+                    fullBody += `\n• ${nestedNames.join(", ")}`;
+                  }
+                }
+                if (stepNote) fullBody += `\n(${stepNote})`;
+                mealSteps.push(fullBody);
+              }
+            } else {
+              const dcNote = stripHtml(dc.note || "");
+              let fullBody = dcName;
+              if (subNodes.length > 0) {
+                const subNames = subNodes.map((x) => stripHtml(x.name || "")).filter(Boolean);
+                if (subNames.length > 0) fullBody += `\n• ${subNames.join(", ")}`;
+              }
+              if (dcNote) fullBody += `\n(${dcNote})`;
+              mealSteps.push(fullBody);
+            }
+          }
+        }
+      }
+
+      // Build cards for this meal
+      const shortTitle = mealName.length > 26 ? mealName.slice(0, 23) + "..." : mealName;
+      if (ingredientsList.length === 0 && mealSteps.length === 0) {
+        cards.push({
+          mode: "RECIPE",
+          header: `${dayName}: Dinner`,
+          body: mealNote ? `${mealName}\n${mealNote}` : mealName,
+          footer: "KEY: Next dinner  |  BOOT: Switch mode",
+        });
+      } else {
+        const mealCards = [];
+        if (ingredientsList.length > 0) {
+          mealCards.push({
+            headerPrefix: `${dayName}: ${shortTitle}`,
+            body: `Ingredients: ${ingredientsList.join(", ")}`,
+          });
+        }
+        for (const stepBody of mealSteps) {
+          mealCards.push({
+            headerPrefix: shortTitle,
+            body: stepBody,
+          });
+        }
+        const total = mealCards.length;
+        mealCards.forEach((mc, idx) => {
+          cards.push({
+            mode: "RECIPE",
+            header: `${mc.headerPrefix} (${idx + 1}/${total})`,
+            body: mc.body,
+            footer: idx === total - 1
+              ? "KEY: Next dinner  |  BOOT: Switch mode"
+              : `Press KEY for Step ${idx + 2}`,
+          });
+        });
+      }
+    }
+  }
+
+  if (cards.length === 0) {
+    return [
+      {
+        mode: "RECIPE",
+        header: "Dinners (Empty)",
+        body: "No dinner recipes found under Dinners this week.",
+        footer: "Hold KEY: Sync  |  BOOT: Switch mode",
+      },
+    ];
+  }
+
+  return cards;
 };
 
 // Factory function to create and configure the MCP server
@@ -336,6 +471,27 @@ app.get('/api/deck', async (req, res) => {
     });
   } catch (err) {
     console.error('Error in /api/deck:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Multi-mode Ambient Deck JSON endpoint (syncs all WorkFlowy-backed modes)
+app.get('/api/decks', async (req, res) => {
+  try {
+    const limit = parseInt(req.query.limit, 10) || 5;
+    const [workflowyCards, recipeCards] = await Promise.all([
+      getTodaysDeckCards(limit),
+      getDinnerRecipeCards(),
+    ]);
+    res.json({
+      updatedAt: new Date().toISOString(),
+      decks: {
+        WORKFLOWY: workflowyCards,
+        RECIPE: recipeCards,
+      },
+    });
+  } catch (err) {
+    console.error('Error in /api/decks:', err);
     res.status(500).json({ error: err.message });
   }
 });
