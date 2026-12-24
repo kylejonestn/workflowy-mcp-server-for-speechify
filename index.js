@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
+import sharp from 'sharp';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import {
@@ -23,6 +24,7 @@ const LUNCH_ID       = "92e34ada-ad49-3081-539f-bfc27194631d";
 const QUESTION_ID    = "eca47c54-9d0e-4f12-a31f-b44d6afae8a7";
 const FLASHCARD_ID   = "50b776c8-e015-7ae7-fa84-e9fe7149084f";
 const CAPTURE_ID     = "33aeecb9-cecc-48c6-95cb-c78b79005340";
+const PHOTOS_ID      = "2074838a-d14f-4c8f-86b9-bb90049e28b6";
 const DIGEST_DOC_ID  = "1XtDqAHM8oeuc9wSW2pOErTP_90W3blTx5o3UZVnRhNQ";
 const WC_DEVO_DOC_ID = "12TgTQfEgI2t_8rA2hjOIilTUuvammmcg2AQ8hr8EA1Q";
 
@@ -955,6 +957,112 @@ app.post(
     }
   }
 );
+
+// Extract direct image URL from a WorkFlowy node (supports raw URLs, <a>/<img src>, markdown, Drive links, or s3File)
+const extractImageUrl = (node) => {
+  const s3 = node?.data?.s3File;
+  if (s3 && s3.fileName) {
+    if (s3.url) return s3.url;
+    if (node.id && s3.fileName) {
+      return `https://workflowy.com/file-proxy/${node.id}/${encodeURIComponent(s3.fileName)}`;
+    }
+  }
+
+  const combined = `${node.name || ''} ${node.note || ''}`;
+  const urlMatch = combined.match(/https?:\/\/[^\s"'<>)]+/i);
+  if (!urlMatch) return null;
+
+  let url = urlMatch[0];
+  // Convert Google Drive viewer links to direct download links
+  const driveMatch = url.match(/drive\.google\.com\/file\/d\/([^/]+)/i);
+  if (driveMatch) {
+    url = `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`;
+  }
+  return url;
+};
+
+// Floyd-Steinberg dither 400x300 grayscale raw buffer -> 15,000-byte 1-bit XBM (LSB-first, 1=black)
+const floydSteinbergToXbm = (grayBuf, w = 400, h = 300) => {
+  const err = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) err[i] = grayBuf[i];
+
+  const rowBytes = Math.ceil(w / 8); // 50 bytes for w=400
+  const xbm = Buffer.alloc(rowBytes * h);
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const oldVal = err[idx];
+      const newVal = oldVal < 128 ? 0 : 255; // 0 = black ink, 255 = white background
+      const qErr = oldVal - newVal;
+
+      if (newVal === 0) {
+        xbm[y * rowBytes + (x >> 3)] |= (1 << (x & 7));
+      }
+
+      if (x + 1 < w) err[idx + 1] += qErr * (7 / 16);
+      if (y + 1 < h) {
+        if (x > 0) err[idx + w - 1] += qErr * (3 / 16);
+        err[idx + w] += qErr * (5 / 16);
+        if (x + 1 < w) err[idx + w + 1] += qErr * (1 / 16);
+      }
+    }
+  }
+  return xbm;
+};
+
+// List & randomly shuffle photo URLs from WorkFlowy Photos node
+app.get('/api/photos', requireDeckAuth, async (req, res) => {
+  try {
+    const children = (await fetchDirectChildren(PHOTOS_ID)).filter(isUncompleted);
+    const urls = children.map(extractImageUrl).filter(Boolean);
+
+    // Fisher-Yates shuffle on every reload/refresh
+    for (let i = urls.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [urls[i], urls[j]] = [urls[j], urls[i]];
+    }
+
+    const selected = urls.slice(0, 20);
+    res.json({ count: selected.length, photos: selected });
+  } catch (err) {
+    console.error('Error in /api/photos:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Download, center-crop to 400x300, dither to 1-bit XBM (15,000 bytes)
+app.get('/api/photo', requireDeckAuth, async (req, res) => {
+  try {
+    const targetUrl = req.query.url;
+    if (!targetUrl || typeof targetUrl !== 'string' || !/^https?:\/\//i.test(targetUrl)) {
+      return res.status(400).send('Invalid photo url');
+    }
+
+    const imgRes = await fetch(targetUrl, {
+      headers: { 'User-Agent': 'AmbientDeck/1.0' },
+    });
+    if (!imgRes.ok) {
+      return res.status(502).send(`Failed to fetch photo (${imgRes.status})`);
+    }
+
+    const arrBuf = await imgRes.arrayBuffer();
+    const gray = await sharp(Buffer.from(arrBuf))
+      .rotate()
+      .resize(400, 300, { fit: 'cover', position: 'centre' })
+      .grayscale()
+      .raw()
+      .toBuffer();
+
+    const xbm = floydSteinbergToXbm(gray, 400, 300);
+    res.set('Content-Type', 'application/octet-stream');
+    res.set('Content-Length', String(xbm.length));
+    res.send(xbm);
+  } catch (err) {
+    console.error('Error in /api/photo:', err);
+    res.status(500).send(err.message);
+  }
+});
 
 // Root GET health check
 app.get('/', (req, res) => {
