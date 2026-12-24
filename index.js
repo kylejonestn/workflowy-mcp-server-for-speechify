@@ -1031,14 +1031,42 @@ app.get('/api/photos', requireDeckAuth, async (req, res) => {
   }
 });
 
-// Download, center-crop to 400x300, dither to 1-bit XBM (15,000 bytes)
+// Resolve x.com / twitter.com status links to direct media URLs via vxtwitter/fxtwitter
+const resolveMediaUrl = async (rawUrl) => {
+  const xMatch = rawUrl.match(/^https?:\/\/(?:www\.)?(?:x\.com|twitter\.com)\/([^/]+)\/status\/(\d+)/i);
+  if (!xMatch) return rawUrl;
+
+  const [, user, statusId] = xMatch;
+  try {
+    const res = await fetch(`https://api.vxtwitter.com/${user}/status/${statusId}`, {
+      headers: { 'User-Agent': 'AmbientDeck/1.0' },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data.media_extended) && data.media_extended.length > 0) {
+        const m = data.media_extended[0];
+        if (m.thumbnail_url && m.type === 'video') return m.thumbnail_url;
+        if (m.url) return m.url;
+      }
+      if (Array.isArray(data.mediaURLs) && data.mediaURLs.length > 0) {
+        return data.mediaURLs[0];
+      }
+    }
+  } catch (e) {
+    console.warn('vxtwitter resolve failed:', e.message);
+  }
+  return rawUrl;
+};
+
+// Download, center-crop to 400x300, dither to 1-bit XBM (4-byte header + N * 15,000 bytes)
 app.get('/api/photo', requireDeckAuth, async (req, res) => {
   try {
-    const targetUrl = req.query.url;
-    if (!targetUrl || typeof targetUrl !== 'string' || !/^https?:\/\//i.test(targetUrl)) {
+    const rawUrl = req.query.url;
+    if (!rawUrl || typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) {
       return res.status(400).send('Invalid photo url');
     }
 
+    const targetUrl = await resolveMediaUrl(rawUrl);
     const imgRes = await fetch(targetUrl, {
       headers: { 'User-Agent': 'AmbientDeck/1.0' },
     });
@@ -1046,8 +1074,35 @@ app.get('/api/photo', requireDeckAuth, async (req, res) => {
       return res.status(502).send(`Failed to fetch photo (${imgRes.status})`);
     }
 
-    const arrBuf = await imgRes.arrayBuffer();
-    const gray = await sharp(Buffer.from(arrBuf))
+    const inputBuf = Buffer.from(await imgRes.arrayBuffer());
+    const meta = await sharp(inputBuf, { animated: true }).metadata();
+    const totalPages = meta.pages || 1;
+
+    if (totalPages > 1) {
+      const maxFrames = 16;
+      const step = Math.max(1, Math.floor(totalPages / maxFrames));
+      const frameBuffers = [];
+
+      for (let p = 0; p < totalPages && frameBuffers.length < maxFrames; p += step) {
+        const gray = await sharp(inputBuf, { page: p })
+          .rotate()
+          .resize(400, 300, { fit: 'cover', position: 'centre' })
+          .grayscale()
+          .raw()
+          .toBuffer();
+        frameBuffers.push(floydSteinbergToXbm(gray, 400, 300));
+      }
+
+      const frameCount = frameBuffers.length;
+      const fps = 8;
+      const header = Buffer.from([frameCount, fps, 0, 0]);
+      const out = Buffer.concat([header, ...frameBuffers]);
+      res.set('Content-Type', 'application/octet-stream');
+      res.set('Content-Length', String(out.length));
+      return res.send(out);
+    }
+
+    const gray = await sharp(inputBuf)
       .rotate()
       .resize(400, 300, { fit: 'cover', position: 'centre' })
       .grayscale()
@@ -1055,9 +1110,11 @@ app.get('/api/photo', requireDeckAuth, async (req, res) => {
       .toBuffer();
 
     const xbm = floydSteinbergToXbm(gray, 400, 300);
+    const header = Buffer.from([1, 0, 0, 0]);
+    const out = Buffer.concat([header, xbm]);
     res.set('Content-Type', 'application/octet-stream');
-    res.set('Content-Length', String(xbm.length));
-    res.send(xbm);
+    res.set('Content-Length', String(out.length));
+    res.send(out);
   } catch (err) {
     console.error('Error in /api/photo:', err);
     res.status(500).send(err.message);
