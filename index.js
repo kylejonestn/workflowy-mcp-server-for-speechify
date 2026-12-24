@@ -19,6 +19,7 @@ const TODAYS_DECK_ID = "c6936262-10a1-abf1-4d1a-6ac135557435";
 const DINNERS_ID     = "49a564ca-1e08-b7fb-7741-a2b21d35e384";
 const LUNCH_ID       = "92e34ada-ad49-3081-539f-bfc27194631d";
 const QUESTION_ID    = "eca47c54-9d0e-4f12-a31f-b44d6afae8a7";
+const FLASHCARD_ID   = "50b776c8-e015-7ae7-fa84-e9fe7149084f";
 
 // Helper function to fetch WorkFlowy full export and build a parent->children lookup
 const fetchWorkflowyExportMap = async () => {
@@ -393,6 +394,72 @@ const getQuestionCards = async () => {
   }));
 };
 
+// Helper: fetch Kyle's Leitner Box (Levels -> Prompt bullet + Answer note)
+const getFlashcardCards = async () => {
+  const levelNodes = (await fetchDirectChildren(FLASHCARD_ID)).filter(
+    (n) => isUncompleted(n) && stripHtml(n.name || "").length > 0
+  );
+
+  const pairs = [];
+  for (const levelNode of levelNodes) {
+    const levelName = stripHtml(levelNode.name || "");
+    const items = (await fetchDirectChildren(levelNode.id)).filter(
+      (c) => isUncompleted(c) && stripHtml(c.name || "").length > 0
+    );
+
+    // Shuffle within each level so lower levels appear first in fresh order
+    for (let i = items.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [items[i], items[j]] = [items[j], items[i]];
+    }
+
+    for (const item of items) {
+      const prompt = stripHtml(item.name || "");
+      const answer = stripHtml(item.note || "");
+      pairs.push({
+        levelName,
+        prompt,
+        answer: answer || "(No answer note yet)",
+      });
+    }
+  }
+
+  if (pairs.length === 0) {
+    return [
+      {
+        mode: "FLASHCARD",
+        header: "Leitner Box (Empty)",
+        body: "No flashcards found in WorkFlowy.",
+        footer: "Hold KEY: Sync  |  BOOT: Switch mode",
+      },
+    ];
+  }
+
+  // Cap at 18 flashcards (36 cards total, within ESP32's 40-card per-mode buffer)
+  const selected = pairs.slice(0, 18);
+  const total = selected.length;
+  const cards = [];
+
+  selected.forEach((fc, idx) => {
+    cards.push({
+      mode: "FLASHCARD",
+      header: `${fc.levelName} (${idx + 1}/${total}) - PROMPT`,
+      body: fc.prompt,
+      footer: "KEY: Flip answer  |  2x KEY: Back",
+    });
+    cards.push({
+      mode: "FLASHCARD",
+      header: `${fc.levelName} (${idx + 1}/${total}) - ANSWER`,
+      body: fc.answer,
+      footer: idx === total - 1
+        ? "KEY: Restart  |  Hold KEY: Shuffle"
+        : "KEY: Next card  |  2x KEY: Back",
+    });
+  });
+
+  return cards;
+};
+
 // Factory function to create and configure the MCP server
 const createMcpServer = () => {
   const server = new Server(
@@ -587,11 +654,12 @@ app.get('/api/deck', async (req, res) => {
 app.get('/api/decks', async (req, res) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 5;
-    const [workflowyCards, recipeCards, lunchCards, questionCards] = await Promise.all([
+    const [workflowyCards, recipeCards, lunchCards, questionCards, flashcardCards] = await Promise.all([
       getTodaysDeckCards(limit),
       getDinnerRecipeCards(),
       getLunchCards(),
       getQuestionCards(),
+      getFlashcardCards(),
     ]);
     res.json({
       updatedAt: new Date().toISOString(),
@@ -600,6 +668,7 @@ app.get('/api/decks', async (req, res) => {
         RECIPE: recipeCards,
         LUNCH: lunchCards,
         QUESTION: questionCards,
+        FLASHCARD: flashcardCards,
       },
     });
   } catch (err) {
