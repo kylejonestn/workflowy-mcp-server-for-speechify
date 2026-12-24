@@ -84,6 +84,18 @@ const getTodaysDeck = async () => {
   return formatOutline(foundNode);
 };
 
+// Strip HTML tags (e.g., <a href="...">Webex</a> -> Webex) and decode common entities
+const stripHtml = (str = "") =>
+  str
+    .replace(/<a\b[^>]*>(.*?)<\/a>/gi, "$1")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim();
+
 // Helper function to fetch direct children of "Today's Deck" via /api/v1/nodes
 const getTodaysDeckCards = async (limit = 5) => {
   const url = `https://workflowy.com/api/v1/nodes?parent_id=${encodeURIComponent(TODAYS_DECK_ID)}`;
@@ -122,8 +134,8 @@ const getTodaysDeckCards = async (limit = 5) => {
   }
 
   return topItems.map((item, idx) => {
-    const title = (item.name || item.nm || "Untitled").trim();
-    const note = (item.note || item.no || "").trim();
+    const title = stripHtml(item.name || item.nm || "Untitled");
+    const note = stripHtml(item.note || item.no || "");
     const body = note ? `${title}\n${note}` : title;
     const isLast = idx === total - 1;
 
