@@ -23,6 +23,7 @@ sharp.concurrency(1);
 const app = express();
 const PORT = process.env.PORT || 3000;
 const WORKFLOWY_API_KEY = process.env.WORKFLOWY_API_KEY;
+const WORKFLOWY_API_BASE = (process.env.WORKFLOWY_API_BASE || 'https://workflowy.com/api/v1').replace(/\/+$/, '');
 
 app.use(cors({ origin: '*' }));
 app.use(express.json());
@@ -35,12 +36,13 @@ const QUESTION_ID    = "eca47c54-9d0e-4f12-a31f-b44d6afae8a7";
 const FLASHCARD_ID   = "50b776c8-e015-7ae7-fa84-e9fe7149084f";
 const CAPTURE_ID     = "33aeecb9-cecc-48c6-95cb-c78b79005340";
 const PHOTOS_ID      = "2074838a-d14f-4c8f-86b9-bb90049e28b6";
+const SPELLFLOW_WORDS_ID = process.env.SPELLFLOW_WORDS_ID || "2f070bad-a4c8-e7e7-9c1e-ecd4c56a712a";
 const DIGEST_DOC_ID  = "1XtDqAHM8oeuc9wSW2pOErTP_90W3blTx5o3UZVnRhNQ";
 const WC_DEVO_DOC_ID = "12TgTQfEgI2t_8rA2hjOIilTUuvammmcg2AQ8hr8EA1Q";
 
 // Helper function to fetch direct children of a node via /api/v1/nodes
 const fetchDirectChildren = async (parentId) => {
-  const url = `https://workflowy.com/api/v1/nodes?parent_id=${encodeURIComponent(parentId)}`;
+  const url = `${WORKFLOWY_API_BASE}/nodes?parent_id=${encodeURIComponent(parentId)}`;
   const response = await fetch(url, {
     headers: {
       Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
@@ -609,6 +611,318 @@ const getDailyCards = async (tz = 'America/Chicago', forceRefresh = false) => {
   ];
 };
 
+// --- SpellFlow Aloud Helpers (Misspelled Words node) ---
+const stripHtmlPreserveText = (str = "") =>
+  String(str)
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const parseSpellflowBullet = (rawName = "", rawNote = "") => {
+  const rawStr = String(rawName);
+  const lowerOriginal = rawStr.toLowerCase();
+  const cleanedName = stripHtmlPreserveText(rawStr);
+  if (!cleanedName) return null;
+
+  const lowerRaw = cleanedName.toLowerCase();
+  if (
+    lowerRaw === "misspelled words" ||
+    lowerOriginal.includes("spellingtraining") ||
+    lowerOriginal.includes("quizlet") ||
+    lowerOriginal.includes("workflowy.com") ||
+    lowerRaw.includes("partial list")
+  ) {
+    return null;
+  }
+
+  // Extract inline parenthetical hints before stripping them from the word candidate
+  const inlineHints = [];
+  const withoutParens = cleanedName.replace(/\(([^)]*)\)/g, (_, inner) => {
+    const hint = stripHtmlPreserveText(inner).replace(/https?:\/\/[^\s)]+/gi, "").trim();
+    if (hint) inlineHints.push(hint);
+    return " ";
+  });
+
+  const candidate = withoutParens
+    .replace(/https?:\/\/[^\s)]+/gi, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[^a-zA-Z]+|[^a-zA-Z]+$/g, "")
+    .trim();
+
+  if (
+    candidate.length < 2 ||
+    candidate.length > 40 ||
+    !/[a-zA-Z]{2,}/.test(candidate) ||
+    candidate.split(/\s+/).length > 3
+  ) {
+    return null;
+  }
+
+  const cleanedNote = stripHtmlPreserveText(rawNote)
+    .replace(/https?:\/\/[^\s)]+/gi, "")
+    .trim();
+
+  const noteParts = [...new Set([...inlineHints, cleanedNote].filter(Boolean))];
+  return {
+    word: candidate.toLowerCase(),
+    displayWord: candidate,
+    note: noteParts.join(" · "),
+  };
+};
+
+// Track all node IDs (completed + uncompleted) under SPELLFLOW_WORDS_ID to scope mutations
+const spellflowAllowedNodeIds = new Set();
+
+const isValidNodeId = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]{8,64}$/.test(id.trim());
+
+const fetchSpellflowSubtree = async (parentId = SPELLFLOW_WORDS_ID, depth = 0, maxDepth = 3, visited = new Set()) => {
+  if (visited.has(parentId)) return [];
+  visited.add(parentId);
+
+  const kids = await fetchDirectChildren(parentId);
+  const results = [];
+
+  for (const node of kids) {
+    if (node.id && visited.has(node.id)) {
+      continue;
+    }
+    if (node.id) {
+      spellflowAllowedNodeIds.add(node.id);
+    }
+    let children = [];
+    if (depth < maxDepth && node.id) {
+      children = await fetchSpellflowSubtree(node.id, depth + 1, maxDepth, visited);
+    }
+    results.push({ node, children });
+  }
+
+  return results;
+};
+
+const refreshSpellflowSubtree = async () => {
+  spellflowAllowedNodeIds.clear();
+  return fetchSpellflowSubtree(SPELLFLOW_WORDS_ID, 0, 3, new Set());
+};
+
+const ensureSpellflowNodeIdsAllowed = async (ids) => {
+  const cleanIds = [...new Set(ids.map((id) => (typeof id === "string" ? id.trim() : "")))];
+  if (cleanIds.length === 0 || cleanIds.some((id) => !isValidNodeId(id))) {
+    return { allowed: false, cleanIds };
+  }
+
+  const hasAll = cleanIds.every((id) => spellflowAllowedNodeIds.has(id));
+  if (!hasAll) {
+    await refreshSpellflowSubtree();
+  }
+
+  return {
+    allowed: cleanIds.every((id) => spellflowAllowedNodeIds.has(id)),
+    cleanIds,
+  };
+};
+
+const getSpellflowWords = async () => {
+  const tree = await refreshSpellflowSubtree();
+  const byWord = new Map();
+
+  const walk = (entries, group = null) => {
+    for (const { node, children } of entries) {
+      if (!isUncompleted(node)) continue;
+
+      if (children.length > 0) {
+        const nextGroup = stripHtmlPreserveText(node.name || "") || group;
+        walk(children, nextGroup);
+        continue;
+      }
+
+      const parsed = parseSpellflowBullet(node.name || "", node.note || "");
+      if (!parsed) continue;
+
+      const existing = byWord.get(parsed.word);
+      if (existing) {
+        if (node.id && !existing.nodeIds.includes(node.id)) {
+          existing.nodeIds.push(node.id);
+        }
+        if (!existing.note && parsed.note) {
+          existing.note = parsed.note;
+        }
+      } else {
+        byWord.set(parsed.word, {
+          id: node.id,
+          word: parsed.word,
+          displayWord: parsed.displayWord,
+          note: parsed.note,
+          group,
+          priority: node.priority ?? 0,
+          nodeIds: node.id ? [node.id] : [],
+        });
+      }
+    }
+  };
+
+  walk(tree, null);
+  const words = [...byWord.values()];
+
+  return {
+    parentId: SPELLFLOW_WORDS_ID,
+    count: words.length,
+    updatedAt: new Date().toISOString(),
+    words,
+  };
+};
+
+const setWorkflowyNodeCompleted = async (nodeId, completed = true) => {
+  const action = completed ? "complete" : "uncomplete";
+  const url = `${WORKFLOWY_API_BASE}/nodes/${encodeURIComponent(nodeId)}/${action}`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+  });
+  if (!response.ok) {
+    const errText = await response.text().catch(() => "");
+    throw new Error(`Workflowy ${action} error (${response.status}): ${errText || response.statusText}`);
+  }
+  return true;
+};
+
+const createSpellflowWord = async (rawWord, rawNote = "") => {
+  const parsed = parseSpellflowBullet(rawWord, rawNote);
+  if (!parsed) {
+    const err = new Error("Please provide a valid spelling word (2-40 characters, no links).");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const payload = {
+    parent_id: SPELLFLOW_WORDS_ID,
+    name: parsed.displayWord,
+    position: "top",
+  };
+  if (parsed.note) {
+    payload.note = parsed.note;
+  }
+
+  const response = await fetch(`${WORKFLOWY_API_BASE}/nodes`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => "");
+    throw new Error(`Workflowy create error (${response.status}): ${errText || response.statusText}`);
+  }
+
+  const data = await response.json();
+  const itemId = data.item_id || data.id;
+  if (itemId) {
+    spellflowAllowedNodeIds.add(itemId);
+  }
+
+  return {
+    id: itemId,
+    word: parsed.word,
+    displayWord: parsed.displayWord,
+    note: parsed.note,
+    group: null,
+    nodeIds: itemId ? [itemId] : [],
+  };
+};
+
+// Shared MCP tool definitions and executor
+const MCP_TOOLS = [
+  {
+    name: 'get_workflowy_tree',
+    description: 'Fetches the current Workflowy outline tree and active lists.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filter: {
+          type: 'string',
+          description: 'Optional keyword to search in outline items.',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_misspelled_words',
+    description: 'Fetches active (uncompleted) misspelled words from the SpellFlow Workflowy node.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'complete_misspelled_word',
+    description: 'Marks a misspelled word node inside the SpellFlow Workflowy list as complete (or uncomplete).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: {
+          type: 'string',
+          description: 'Workflowy node ID under the Misspelled Words list.',
+        },
+        completed: {
+          type: 'boolean',
+          description: 'True to mark complete (default), false to uncomplete.',
+        },
+      },
+      required: ['id'],
+    },
+  },
+];
+
+const executeMcpTool = async (name, args = {}) => {
+  if (name === 'get_workflowy_tree') {
+    const cleanText = await getTodaysDeck();
+    return {
+      content: [{ type: 'text', text: cleanText }],
+    };
+  }
+
+  if (name === 'get_misspelled_words') {
+    const result = await getSpellflowWords();
+    return {
+      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    };
+  }
+
+  if (name === 'complete_misspelled_word') {
+    const nodeId = args?.id;
+    const completed = args?.completed !== false;
+    const { allowed, cleanIds } = await ensureSpellflowNodeIdsAllowed([nodeId]);
+    if (!allowed) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Node ID is not within the SpellFlow Misspelled Words list: ${nodeId}` }],
+      };
+    }
+    await setWorkflowyNodeCompleted(cleanIds[0], completed);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({ ok: true, id: cleanIds[0], completed }),
+        },
+      ],
+    };
+  }
+
+  throw new Error(`Tool not found: ${name}`);
+};
+
 // Factory function to create and configure the MCP server
 const createMcpServer = () => {
   const server = new Server(
@@ -624,38 +938,18 @@ const createMcpServer = () => {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-      {
-        name: 'get_workflowy_tree',
-        description: 'Fetches the current Workflowy outline tree and active lists.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            filter: {
-              type: 'string',
-              description: 'Optional keyword to search in outline items.',
-            },
-          },
-        },
-      },
-    ],
+    tools: MCP_TOOLS,
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    if (request.params.name === 'get_workflowy_tree') {
-      try {
-        const cleanText = await getTodaysDeck();
-        return {
-          content: [{ type: 'text', text: cleanText }],
-        };
-      } catch (err) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: `Failed to fetch tree: ${err.message}` }],
-        };
-      }
+    try {
+      return await executeMcpTool(request.params.name, request.params.arguments || {});
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Failed: ${err.message}` }],
+      };
     }
-    throw new Error(`Tool not found: ${request.params.name}`);
   });
 
   return server;
@@ -698,31 +992,19 @@ const handleDirectJsonRpc = async (req, res) => {
       jsonrpc: '2.0',
       id,
       result: {
-        tools: [
-          {
-            name: 'get_workflowy_tree',
-            description: 'Fetches the current Workflowy outline tree and active lists.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                filter: { type: 'string', description: 'Optional search keyword.' },
-              },
-            },
-          },
-        ],
+        tools: MCP_TOOLS,
       },
     });
   }
 
   if (method === 'tools/call') {
     try {
-      const cleanText = await getTodaysDeck();
+      const toolName = params?.name || 'get_workflowy_tree';
+      const result = await executeMcpTool(toolName, params?.arguments || {});
       return res.json({
         jsonrpc: '2.0',
         id,
-        result: {
-          content: [{ type: 'text', text: cleanText }],
-        },
+        result,
       });
     } catch (err) {
       return res.json({
@@ -803,6 +1085,89 @@ const requireDeckAuth = (req, res, next) => {
 
   next();
 };
+
+// Auth middleware for SpellFlow endpoints (accepts SPELLFLOW_API_TOKEN or DECK_API_TOKEN)
+const requireSpellflowAuth = (req, res, next) => {
+  const validTokens = [process.env.SPELLFLOW_API_TOKEN, process.env.DECK_API_TOKEN].filter(Boolean);
+  if (validTokens.length === 0) {
+    return res.status(503).json({ error: 'Neither SPELLFLOW_API_TOKEN nor DECK_API_TOKEN is configured on the server.' });
+  }
+
+  const authHeader = req.get('authorization') || '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const provided = bearerToken || req.get('x-spellflow-token') || req.get('x-deck-token') || '';
+  const providedBuf = Buffer.from(provided);
+
+  const matched = validTokens.some((expected) => {
+    const expectedBuf = Buffer.from(expected);
+    return providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
+  });
+
+  if (!matched) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  next();
+};
+
+// SpellFlow REST API endpoints (always fresh, scoped to SPELLFLOW_WORDS_ID)
+app.get('/api/spellflow/words', requireSpellflowAuth, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const data = await getSpellflowWords();
+    res.json(data);
+  } catch (err) {
+    console.error('Error in GET /api/spellflow/words:', err);
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/spellflow/words', requireSpellflowAuth, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const item = await createSpellflowWord(req.body?.word || '', req.body?.note || '');
+    res.status(201).json({ ok: true, item });
+  } catch (err) {
+    console.error('Error in POST /api/spellflow/words:', err);
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/spellflow/words/:id/complete', requireSpellflowAuth, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const extraIds = Array.isArray(req.body?.nodeIds) ? req.body.nodeIds : [];
+    const { allowed, cleanIds } = await ensureSpellflowNodeIdsAllowed([req.params.id, ...extraIds]);
+    if (!allowed) {
+      return res.status(403).json({ error: 'One or more node IDs are not inside the SpellFlow Misspelled Words list.' });
+    }
+    for (const nodeId of cleanIds) {
+      await setWorkflowyNodeCompleted(nodeId, true);
+    }
+    res.json({ ok: true, completedIds: cleanIds });
+  } catch (err) {
+    console.error('Error in POST /api/spellflow/words/:id/complete:', err);
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/spellflow/words/:id/uncomplete', requireSpellflowAuth, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const extraIds = Array.isArray(req.body?.nodeIds) ? req.body.nodeIds : [];
+    const { allowed, cleanIds } = await ensureSpellflowNodeIdsAllowed([req.params.id, ...extraIds]);
+    if (!allowed) {
+      return res.status(403).json({ error: 'One or more node IDs are not inside the SpellFlow Misspelled Words list.' });
+    }
+    for (const nodeId of cleanIds) {
+      await setWorkflowyNodeCompleted(nodeId, false);
+    }
+    res.json({ ok: true, uncompletedIds: cleanIds });
+  } catch (err) {
+    console.error('Error in POST /api/spellflow/words/:id/uncomplete:', err);
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
 
 // Ambient Deck JSON endpoint (returns top uncompleted Today's Deck items)
 app.get('/api/deck', requireDeckAuth, async (req, res) => {
@@ -911,7 +1276,7 @@ app.post(
         return res.status(422).json({ error: 'Could not transcribe any speech from audio.' });
       }
 
-      const wfRes = await fetch('https://workflowy.com/api/v1/nodes', {
+      const wfRes = await fetch(`${WORKFLOWY_API_BASE}/nodes`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
