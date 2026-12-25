@@ -17,6 +17,8 @@ import {
 import fetch from 'node-fetch';
 
 const execFileAsync = promisify(execFile);
+sharp.cache(false);
+sharp.concurrency(1);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -36,38 +38,6 @@ const PHOTOS_ID      = "2074838a-d14f-4c8f-86b9-bb90049e28b6";
 const DIGEST_DOC_ID  = "1XtDqAHM8oeuc9wSW2pOErTP_90W3blTx5o3UZVnRhNQ";
 const WC_DEVO_DOC_ID = "12TgTQfEgI2t_8rA2hjOIilTUuvammmcg2AQ8hr8EA1Q";
 
-// Helper function to fetch WorkFlowy full export and build a parent->children lookup
-const fetchWorkflowyExportMap = async () => {
-  const response = await fetch('https://workflowy.com/api/v1/nodes-export', {
-    headers: {
-      Authorization: `Bearer ${WORKFLOWY_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-  });
-
-  if (!response.ok) {
-    throw new Error(`Workflowy API Error: ${response.status} ${response.statusText}`);
-  }
-
-  const data = await response.json();
-  const nodesList = Array.isArray(data) ? data : (data.nodes || data.items || []);
-
-  const byId = new Map();
-  const byParent = new Map();
-  for (const n of nodesList) {
-    byId.set(n.id, n);
-    const pid = n.parent_id || '__root__';
-    if (!byParent.has(pid)) byParent.set(pid, []);
-    byParent.get(pid).push(n);
-  }
-
-  for (const kids of byParent.values()) {
-    kids.sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
-  }
-
-  return { nodesList, byId, byParent };
-};
-
 // Helper function to fetch direct children of a node via /api/v1/nodes
 const fetchDirectChildren = async (parentId) => {
   const url = `https://workflowy.com/api/v1/nodes?parent_id=${encodeURIComponent(parentId)}`;
@@ -86,22 +56,22 @@ const fetchDirectChildren = async (parentId) => {
     .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
 };
 
-// Helper function to fetch WorkFlowy full export and locate "Today's Deck" node (for MCP)
-const fetchTodaysDeckNode = async () => {
-  const { nodesList, byParent } = await fetchWorkflowyExportMap();
-
-  let foundNode = nodesList.find(
-    (n) => n.id === TODAYS_DECK_ID || (n.id && n.id.includes(TODAYS_DECK_ID))
+// Recursively fetch subtree under a node via /api/v1/nodes (avoids loading full-account nodes-export)
+const fetchNodeTree = async (parentId, depth = 0, maxDepth = 5) => {
+  const kids = await fetchDirectChildren(parentId);
+  if (depth >= maxDepth) return kids;
+  return Promise.all(
+    kids.map(async (k) => ({
+      ...k,
+      children: await fetchNodeTree(k.id, depth + 1, maxDepth),
+    }))
   );
+};
 
-  if (foundNode && !foundNode.children && !foundNode.ch) {
-    const attachChildren = (node) => {
-      const kids = byParent.get(node.id) || [];
-      return { ...node, children: kids.map(attachChildren) };
-    };
-    foundNode = attachChildren(foundNode);
-  }
-
+// Helper function to locate "Today's Deck" node and its subtree (for MCP)
+const fetchTodaysDeckNode = async () => {
+  const children = await fetchNodeTree(TODAYS_DECK_ID, 0, 5);
+  const foundNode = { id: TODAYS_DECK_ID, name: "Today's Deck", children };
   return { foundNode, targetId: TODAYS_DECK_ID };
 };
 
@@ -784,9 +754,10 @@ const handleSSE = async (req, res) => {
 
   sseTransports.set(transport.sessionId, transport);
 
-  req.on('close', () => {
-    sseTransports.delete(transport.sessionId);
-  });
+  const cleanup = () => sseTransports.delete(transport.sessionId);
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+  transport.onclose = cleanup;
 
   await server.connect(transport);
 };
@@ -989,9 +960,13 @@ const extractImageUrl = (node) => {
   return url;
 };
 
-// Floyd-Steinberg dither 400x300 grayscale raw buffer -> 15,000-byte 1-bit XBM (LSB-first, 1=black)
+// Floyd-Steinberg dither 400x300 grayscale raw buffer -> 15,000-byte 1-bit XBM (LSB-first, 1=white)
+let ditherScratch = new Float32Array(400 * 300);
 const floydSteinbergToXbm = (grayBuf, w = 400, h = 300) => {
-  const err = new Float32Array(w * h);
+  if (ditherScratch.length < w * h) {
+    ditherScratch = new Float32Array(w * h);
+  }
+  const err = ditherScratch;
   for (let i = 0; i < w * h; i++) err[i] = grayBuf[i];
 
   const rowBytes = Math.ceil(w / 8); // 50 bytes for w=400
@@ -1153,18 +1128,62 @@ const resolveMediaUrl = async (rawUrl) => {
   return rawUrl;
 };
 
-// Extract up to 16 grayscale 400x300 frames from a video buffer using ffmpeg-static
-const extractVideoFramesToXbm = async (videoBuf, fps = 6, maxFrames = 16) => {
+const MAX_MEDIA_BYTES = 10 * 1024 * 1024; // 10 MB cap to protect 512 MB Render RAM
+const SHARP_MAX_PIXELS = 4000 * 4000;
+
+let photoLock = Promise.resolve();
+const withPhotoLock = (fn) => {
+  const run = photoLock.then(fn, fn);
+  photoLock = run.catch(() => {});
+  return run;
+};
+
+const readResponseCapped = async (res, maxBytes = MAX_MEDIA_BYTES) => {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of res.body) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      res.body.destroy?.();
+      const err = new Error('Media exceeds 10 MB limit');
+      err.statusCode = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, total);
+};
+
+const streamResponseToFileCapped = async (res, destPath, maxBytes = MAX_MEDIA_BYTES) => {
+  const fh = await fs.open(destPath, 'w');
+  let total = 0;
+  try {
+    for await (const chunk of res.body) {
+      total += chunk.length;
+      if (total > maxBytes) {
+        res.body.destroy?.();
+        const err = new Error('Video exceeds 10 MB limit');
+        err.statusCode = 413;
+        throw err;
+      }
+      await fh.write(chunk);
+    }
+  } finally {
+    await fh.close().catch(() => {});
+  }
+};
+
+// Extract up to 16 grayscale 400x300 frames from a video file on disk using single-threaded ffmpeg-static
+const extractVideoFramesToXbm = async (tmpIn, fps = 6, maxFrames = 16) => {
   if (!ffmpegPath) throw new Error('ffmpeg-static binary not available');
   const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const tmpIn = path.join(os.tmpdir(), `ambient_in_${id}.mp4`);
   const tmpOut = path.join(os.tmpdir(), `ambient_out_${id}.raw`);
   try {
-    await fs.writeFile(tmpIn, videoBuf);
     await execFileAsync(
       ffmpegPath,
       [
         '-y',
+        '-threads', '1',
         '-i', tmpIn,
         '-vf', `fps=${fps},scale=400:300:force_original_aspect_ratio=increase,crop=400:300,format=gray`,
         '-frames:v', String(maxFrames),
@@ -1182,7 +1201,6 @@ const extractVideoFramesToXbm = async (videoBuf, fps = 6, maxFrames = 16) => {
     }
     return frameBuffers;
   } finally {
-    await fs.unlink(tmpIn).catch(() => {});
     await fs.unlink(tmpOut).catch(() => {});
   }
 };
@@ -1195,74 +1213,89 @@ app.get('/api/photo', requireDeckAuth, async (req, res) => {
       return res.status(400).send('Invalid photo url');
     }
 
-    const targetUrl = await resolveMediaUrl(rawUrl);
-    const imgRes = await fetch(targetUrl, {
-      headers: { 'User-Agent': 'AmbientDeck/1.0' },
+    const out = await withPhotoLock(async () => {
+      const targetUrl = await resolveMediaUrl(rawUrl);
+      const imgRes = await fetch(targetUrl, {
+        headers: { 'User-Agent': 'AmbientDeck/1.0' },
+      });
+      if (!imgRes.ok) {
+        const err = new Error(`Failed to fetch photo (${imgRes.status})`);
+        err.statusCode = 502;
+        throw err;
+      }
+
+      const contentLen = Number(imgRes.headers.get('content-length') || 0);
+      if (contentLen > MAX_MEDIA_BYTES) {
+        imgRes.body?.destroy?.();
+        const err = new Error('Media exceeds 10 MB limit');
+        err.statusCode = 413;
+        throw err;
+      }
+
+      const contentType = (imgRes.headers.get('content-type') || '').toLowerCase();
+      const isVideo = contentType.startsWith('video/') || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(targetUrl);
+
+      if (isVideo) {
+        const tmpIn = path.join(os.tmpdir(), `ambient_in_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`);
+        try {
+          await streamResponseToFileCapped(imgRes, tmpIn, MAX_MEDIA_BYTES);
+          const fps = 6;
+          const frameBuffers = await extractVideoFramesToXbm(tmpIn, fps, 16);
+          if (frameBuffers.length === 0) {
+            const err = new Error('No video frames extracted');
+            err.statusCode = 422;
+            throw err;
+          }
+          const header = Buffer.from([frameBuffers.length, frameBuffers.length > 1 ? fps : 0, 0, 0]);
+          return Buffer.concat([header, ...frameBuffers]);
+        } finally {
+          await fs.unlink(tmpIn).catch(() => {});
+        }
+      }
+
+      const inputBuf = await readResponseCapped(imgRes, MAX_MEDIA_BYTES);
+      const meta = await sharp(inputBuf, { animated: true, limitInputPixels: SHARP_MAX_PIXELS }).metadata();
+      const totalPages = meta.pages || 1;
+
+      if (totalPages > 1) {
+        const maxFrames = 16;
+        const step = Math.max(1, Math.floor(totalPages / maxFrames));
+        const frameBuffers = [];
+
+        for (let p = 0; p < totalPages && frameBuffers.length < maxFrames; p += step) {
+          const gray = await sharp(inputBuf, { page: p, limitInputPixels: SHARP_MAX_PIXELS })
+            .rotate()
+            .resize(400, 300, { fit: 'cover', position: 'centre' })
+            .grayscale()
+            .raw()
+            .toBuffer();
+          frameBuffers.push(floydSteinbergToXbm(gray, 400, 300));
+        }
+
+        const frameCount = frameBuffers.length;
+        const fps = 8;
+        const header = Buffer.from([frameCount, fps, 0, 0]);
+        return Buffer.concat([header, ...frameBuffers]);
+      }
+
+      const gray = await sharp(inputBuf, { limitInputPixels: SHARP_MAX_PIXELS })
+        .rotate()
+        .resize(400, 300, { fit: 'cover', position: 'centre' })
+        .grayscale()
+        .raw()
+        .toBuffer();
+
+      const xbm = floydSteinbergToXbm(gray, 400, 300);
+      const header = Buffer.from([1, 0, 0, 0]);
+      return Buffer.concat([header, xbm]);
     });
-    if (!imgRes.ok) {
-      return res.status(502).send(`Failed to fetch photo (${imgRes.status})`);
-    }
 
-    const contentType = (imgRes.headers.get('content-type') || '').toLowerCase();
-    const isVideo = contentType.startsWith('video/') || /\.(mp4|mov|webm|m4v)(\?|$)/i.test(targetUrl);
-    const inputBuf = Buffer.from(await imgRes.arrayBuffer());
-
-    if (isVideo) {
-      const fps = 6;
-      const frameBuffers = await extractVideoFramesToXbm(inputBuf, fps, 16);
-      if (frameBuffers.length === 0) {
-        return res.status(422).send('No video frames extracted');
-      }
-      const header = Buffer.from([frameBuffers.length, frameBuffers.length > 1 ? fps : 0, 0, 0]);
-      const out = Buffer.concat([header, ...frameBuffers]);
-      res.set('Content-Type', 'application/octet-stream');
-      res.set('Content-Length', String(out.length));
-      return res.send(out);
-    }
-
-    const meta = await sharp(inputBuf, { animated: true }).metadata();
-    const totalPages = meta.pages || 1;
-
-    if (totalPages > 1) {
-      const maxFrames = 16;
-      const step = Math.max(1, Math.floor(totalPages / maxFrames));
-      const frameBuffers = [];
-
-      for (let p = 0; p < totalPages && frameBuffers.length < maxFrames; p += step) {
-        const gray = await sharp(inputBuf, { page: p })
-          .rotate()
-          .resize(400, 300, { fit: 'cover', position: 'centre' })
-          .grayscale()
-          .raw()
-          .toBuffer();
-        frameBuffers.push(floydSteinbergToXbm(gray, 400, 300));
-      }
-
-      const frameCount = frameBuffers.length;
-      const fps = 8;
-      const header = Buffer.from([frameCount, fps, 0, 0]);
-      const out = Buffer.concat([header, ...frameBuffers]);
-      res.set('Content-Type', 'application/octet-stream');
-      res.set('Content-Length', String(out.length));
-      return res.send(out);
-    }
-
-    const gray = await sharp(inputBuf)
-      .rotate()
-      .resize(400, 300, { fit: 'cover', position: 'centre' })
-      .grayscale()
-      .raw()
-      .toBuffer();
-
-    const xbm = floydSteinbergToXbm(gray, 400, 300);
-    const header = Buffer.from([1, 0, 0, 0]);
-    const out = Buffer.concat([header, xbm]);
     res.set('Content-Type', 'application/octet-stream');
     res.set('Content-Length', String(out.length));
     res.send(out);
   } catch (err) {
     console.error('Error in /api/photo:', err);
-    res.status(500).send(err.message);
+    res.status(err.statusCode || 500).send(err.message);
   }
 });
 
